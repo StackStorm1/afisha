@@ -241,4 +241,45 @@ describe('оформление заказа', () => {
     const link = await screen.findByRole('link', { name: /^Оплатить заказ/ });
     expect(link).toHaveAttribute('href', `/checkout/${order.id}`);
   });
+
+  it('новая карта: валидация пустых полей и оплата после заполнения', async () => {
+    const user = userEvent.setup();
+    const userId = asVisitor();
+    const order = bookSeats(userId);
+    renderAt(`/checkout/${order.id}`);
+    await checkout();
+
+    await user.click(screen.getByRole('button', { name: 'Новая карта' }));
+    await user.click(screen.getByRole('button', { name: 'Оплатить' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Введите 16-значный номер карты'
+    );
+
+    await user.type(screen.getByLabelText('Номер карты'), '4276000000004242');
+    await user.type(screen.getByLabelText('Срок'), '1228');
+    await user.type(screen.getByLabelText('CVC'), '123');
+    await user.click(screen.getByRole('button', { name: 'Оплатить' }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Мои заказы' })
+    ).toBeInTheDocument();
+    expect(getOrder(order.id).status).toBe('paid');
+  });
+
+  it('переключение на СБП и оплата заказа', async () => {
+    const user = userEvent.setup();
+    const userId = asVisitor();
+    const order = bookSeats(userId);
+    renderAt(`/checkout/${order.id}`);
+    await checkout();
+
+    await user.click(screen.getByRole('radio', { name: 'СБП' }));
+    expect(screen.getByText('Система быстрых платежей')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Оплатить' }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Мои заказы' })
+    ).toBeInTheDocument();
+    expect(getOrder(order.id).status).toBe('paid');
+  });
 });

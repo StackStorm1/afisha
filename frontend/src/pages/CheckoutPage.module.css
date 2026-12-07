@@ -245,7 +245,7 @@
   height: 52px;
   padding: 0 28px;
   border: 0;
-  border-radius: var(--radius-pill);
+  border-radius: 0;
   background: var(--color-accent);
   color: #fff;
   font-family: var(--font-display);
