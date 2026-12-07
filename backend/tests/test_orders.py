@@ -393,7 +393,7 @@ async def test_list_and_get_orders(client: AsyncClient, ctx, session: AsyncSessi
     assert fetched.status_code == 200
     assert fetched.json()["data"]["id"] == created["id"]
 
-    other = await make_user(session)
+    other = await make_user(session, email=f"other-{uuid.uuid4()}@example.com")
     other_token, _ = create_access_token(other.id)
     foreign = await client.get(
         f"{URL}/{created['id']}",
@@ -489,3 +489,42 @@ async def test_cancel_order_200_and_paid_409(
     deny = await client.delete(f"{URL}/{second['id']}", headers=ctx.headers)
     assert deny.status_code == 409
     assert deny.json()["code"] == "ORDER_NOT_CANCELLABLE"
+
+
+@pytest.mark.asyncio
+async def test_pay_order_timeout_504_and_retry(client: AsyncClient, ctx):
+    created = (await _post(client, ctx, seat_ids=[ctx.seat_ids[0]])).json()["data"]
+
+    app.dependency_overrides[get_payment_gateway] = lambda: DemoPaymentGateway(
+        force_timeout=True
+    )
+    try:
+        timed_out = await client.post(f"{URL}/{created['id']}/pay", headers=ctx.headers)
+        assert timed_out.status_code == 504
+        assert timed_out.json()["code"] == "GATEWAY_TIMEOUT"
+    finally:
+        app.dependency_overrides.pop(get_payment_gateway, None)
+
+    fetched = await client.get(f"{URL}/{created['id']}", headers=ctx.headers)
+    assert fetched.json()["data"]["status"] == "failed"
+
+    retried = await client.post(f"{URL}/{created['id']}/pay", headers=ctx.headers)
+    assert retried.status_code == 200
+    assert retried.json()["data"]["status"] == "paid"
+
+
+@pytest.mark.asyncio
+async def test_cancel_order_after_session_started_409(
+    client: AsyncClient, ctx, session: AsyncSession
+):
+    created = (await _post(client, ctx, seat_ids=[ctx.seat_ids[0]])).json()["data"]
+    await session.execute(
+        update(SessionModel)
+        .where(SessionModel.id == ctx.db_session.id)
+        .values(starts_at=datetime.now(UTC) - timedelta(minutes=1))
+    )
+    await session.commit()
+
+    deny = await client.delete(f"{URL}/{created['id']}", headers=ctx.headers)
+    assert deny.status_code == 409
+    assert deny.json()["code"] == "SESSION_ALREADY_STARTED"

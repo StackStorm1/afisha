@@ -509,7 +509,7 @@ async def _release_held_bookings(
 
 
 async def cancel_order(db: AsyncSession, order_id: UUID, user: User) -> OrderDetail:
-    """Отменяет неоплаченный заказ и освобождает места (US-17)."""
+    """Отменяет неоплаченный заказ до начала сеанса и освобождает места (US-17)."""
     order = await _get_owned_order(db, order_id, user, for_update=True)
     if order.status in (OrmOrderStatus.PAID, OrmOrderStatus.CANCELLED):
         raise HTTPException(
@@ -517,6 +517,20 @@ async def cancel_order(db: AsyncSession, order_id: UUID, user: User) -> OrderDet
             detail={
                 "code": ErrorCode.ORDER_NOT_CANCELLABLE,
                 "message": "Этот заказ нельзя отменить",
+            },
+        )
+
+    starts_at = (
+        await db.execute(
+            select(Session.starts_at).where(Session.id == order.session_id)
+        )
+    ).scalar_one()
+    if starts_at <= datetime.now(UTC):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": ErrorCode.SESSION_ALREADY_STARTED,
+                "message": "Нельзя отменить заказ после начала сеанса",
             },
         )
 
@@ -591,6 +605,14 @@ async def pay_order(
         # US-16: бронь остаётся в статусе HELD до истечения expires_at.
         order.status = OrmOrderStatus.FAILED
         await db.commit()
+        if result.timed_out:
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail={
+                    "code": ErrorCode.GATEWAY_TIMEOUT,
+                    "message": result.reason or "Платёжный шлюз не ответил вовремя",
+                },
+            )
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail={

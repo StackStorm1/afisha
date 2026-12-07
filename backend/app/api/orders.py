@@ -148,6 +148,10 @@ async def cancel_order(
             "description": "Заказ уже оплачен, отменён или срок удержания истёк",
         },
         500: {"model": ErrorResponse, "description": "Внутренняя ошибка сервера"},
+        504: {
+            "model": ErrorResponse,
+            "description": "Платёжный шлюз не ответил вовремя — можно повторить (US-16)",
+        },
     },
 )
 async def pay_order(
