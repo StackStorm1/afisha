@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import create_access_token
 from app.db.session import get_engine, get_session_maker
 from app.enums import BookingStatus, SessionStatus
+from app.main import app
 from app.models.bookings import Booking
 from app.models.categories import Category
 from app.models.cities import City
@@ -25,6 +26,7 @@ from app.models.users import User
 from app.models.venues import Venue
 from app.schemas.orders import StandingRequest
 from app.services.orders import create_order
+from app.services.payment_gateway import DemoPaymentGateway, get_payment_gateway
 from tests.factories import (
     layout_draft,
     make_event,
@@ -376,3 +378,114 @@ async def test_standing_race_sells_exactly_capacity(migrated_database):
             await s.execute(delete(User).where(User.id.in_(ids.users)))
             await s.commit()
         await get_engine().dispose()
+
+
+@pytest.mark.asyncio
+async def test_list_and_get_orders(client: AsyncClient, ctx, session: AsyncSession):
+    created = (await _post(client, ctx, seat_ids=[ctx.seat_ids[0]])).json()["data"]
+
+    listed = await client.get(f"{URL}?status=pending", headers=ctx.headers)
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()["data"]] == [created["id"]]
+    assert listed.json()["pagination"]["total"] == 1
+
+    fetched = await client.get(f"{URL}/{created['id']}", headers=ctx.headers)
+    assert fetched.status_code == 200
+    assert fetched.json()["data"]["id"] == created["id"]
+
+    other = await make_user(session)
+    other_token, _ = create_access_token(other.id)
+    foreign = await client.get(
+        f"{URL}/{created['id']}",
+        headers={"Authorization": f"Bearer {other_token}"},
+    )
+    assert foreign.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_pay_order_200(client: AsyncClient, ctx, session: AsyncSession):
+    created = (await _post(client, ctx, seat_ids=[ctx.seat_ids[0]])).json()["data"]
+
+    paid = await client.post(
+        f"{URL}/{created['id']}/pay",
+        json={"method": "sbp"},
+        headers=ctx.headers,
+    )
+    assert paid.status_code == 200
+    data = paid.json()["data"]
+    assert data["status"] == "paid"
+    assert data["expires_at"] is None
+
+    booking_status = (
+        await session.execute(
+            select(Booking.status).where(Booking.order_id == uuid.UUID(created["id"]))
+        )
+    ).scalar_one()
+    assert booking_status == BookingStatus.PAID
+
+    repeat = await client.post(f"{URL}/{created['id']}/pay", headers=ctx.headers)
+    assert repeat.status_code == 409
+    assert repeat.json()["code"] == "ORDER_ALREADY_PAID"
+
+
+@pytest.mark.asyncio
+async def test_pay_order_decline_402_and_retry(client: AsyncClient, ctx):
+    created = (await _post(client, ctx, seat_ids=[ctx.seat_ids[0]])).json()["data"]
+
+    app.dependency_overrides[get_payment_gateway] = lambda: DemoPaymentGateway(
+        force_decline=True
+    )
+    try:
+        declined = await client.post(f"{URL}/{created['id']}/pay", headers=ctx.headers)
+        assert declined.status_code == 402
+        assert declined.json()["code"] == "PAYMENT_FAILED"
+    finally:
+        app.dependency_overrides.pop(get_payment_gateway, None)
+
+    fetched = await client.get(f"{URL}/{created['id']}", headers=ctx.headers)
+    assert fetched.json()["data"]["status"] == "failed"
+    assert fetched.json()["data"]["expires_at"] is not None
+
+    retried = await client.post(f"{URL}/{created['id']}/pay", headers=ctx.headers)
+    assert retried.status_code == 200
+    assert retried.json()["data"]["status"] == "paid"
+
+
+@pytest.mark.asyncio
+async def test_pay_order_expired_409(client: AsyncClient, ctx, session: AsyncSession):
+    before = ctx.db_session.seats_available
+    created = (await _post(client, ctx, seat_ids=[ctx.seat_ids[0]])).json()["data"]
+
+    await session.execute(
+        update(Booking)
+        .where(Booking.order_id == uuid.UUID(created["id"]))
+        .values(expires_at=datetime.now(UTC) - timedelta(seconds=5))
+    )
+    await session.commit()
+
+    expired = await client.post(f"{URL}/{created['id']}/pay", headers=ctx.headers)
+    assert expired.status_code == 409
+    assert expired.json()["code"] == "BOOKING_EXPIRED"
+
+    await session.refresh(ctx.db_session)
+    assert ctx.db_session.seats_available == before
+
+
+@pytest.mark.asyncio
+async def test_cancel_order_200_and_paid_409(
+    client: AsyncClient, ctx, session: AsyncSession
+):
+    before = ctx.db_session.seats_available
+    first = (await _post(client, ctx, seat_ids=[ctx.seat_ids[0]])).json()["data"]
+    cancelled = await client.delete(f"{URL}/{first['id']}", headers=ctx.headers)
+    assert cancelled.status_code == 200
+    assert cancelled.json()["data"]["status"] == "cancelled"
+
+    await session.refresh(ctx.db_session)
+    assert ctx.db_session.seats_available == before
+
+    second = (await _post(client, ctx, seat_ids=[ctx.seat_ids[1]])).json()["data"]
+    await client.post(f"{URL}/{second['id']}/pay", headers=ctx.headers)
+    deny = await client.delete(f"{URL}/{second['id']}", headers=ctx.headers)
+    assert deny.status_code == 409
+    assert deny.json()["code"] == "ORDER_NOT_CANCELLABLE"

@@ -1,10 +1,11 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from math import ceil
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import exists, insert, select, update
+from sqlalchemy import exists, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,6 +37,8 @@ from app.schemas.orders import (
     StandingRequest,
 )
 from app.schemas.orders import OrderStatus as SchemaOrderStatus
+from app.schemas.primitives import Pagination
+from app.services.payment_gateway import PaymentGateway
 
 _ACTIVE = [BookingStatus.HELD, BookingStatus.PAID]
 
@@ -315,50 +318,294 @@ async def create_order(
         raise
 
     await db.refresh(order)
+    return await _build_order_detail(db, order)
 
-    sess, venue, city, event = (
+
+async def _build_orders_detail(
+    db: AsyncSession, orders: list[Order]
+) -> list[OrderDetail]:
+    """Собирает OrderDetail для списка заказов без N+1 запросов."""
+    if not orders:
+        return []
+
+    order_ids = [o.id for o in orders]
+    session_ids = list({o.session_id for o in orders})
+
+    session_rows = (
         await db.execute(
             select(Session, VenueModel, CityModel, Event)
             .join(VenueModel, Session.venue_id == VenueModel.id)
             .join(CityModel, VenueModel.city_id == CityModel.id)
             .join(Event, Session.event_id == Event.id)
-            .where(Session.id == session_id)
+            .where(Session.id.in_(session_ids))
         )
-    ).one()
+    ).all()
+    sessions_by_id = {sess.id: (sess, venue, city, event) for sess, venue, city, event in session_rows}
 
-    return OrderDetail(
-        id=order.id,
-        session=OrderSessionRef(
-            id=sess.id,
-            event=OrderEventRef(
-                id=event.id,
-                title=event.title,
-                poster_url=event.poster_url,
-            ),
-            venue=OrderVenueRef(
-                name=venue.name,
-                address=venue.address,
-                city=CitySchema.model_validate(city),
-            ),
-            starts_at=sess.starts_at,
-            price=sess.base_price,
-        ),
-        seats=[
-            BookedSeat(
-                id=t.seat.id,
-                section=BookedSection(
-                    id=t.section.id, name=t.section.name, kind=t.section.kind.lower()
+    booking_rows = (
+        await db.execute(
+            select(Booking, Seat, Section, PriceZone)
+            .join(Seat, Seat.id == Booking.seat_id)
+            .join(Section, Section.id == Seat.section_id)
+            .join(PriceZone, PriceZone.id == Seat.price_zone_id)
+            .where(Booking.order_id.in_(order_ids))
+            .order_by(Section.sort_order, Seat.unit_no)
+        )
+    ).all()
+
+    bookings_by_order: dict[UUID, list[tuple[Booking, Seat, Section, PriceZone]]] = {}
+    for row in booking_rows:
+        bookings_by_order.setdefault(row[0].order_id, []).append(row)
+
+    result: list[OrderDetail] = []
+    for order in orders:
+        sess, venue, city, event = sessions_by_id[order.session_id]
+        items = bookings_by_order.get(order.id, [])
+        expires_at = (
+            min((b.expires_at for b, *_ in items if b.expires_at is not None), default=None)
+            if order.status in (OrmOrderStatus.PENDING, OrmOrderStatus.FAILED)
+            else None
+        )
+        result.append(
+            OrderDetail(
+                id=order.id,
+                session=OrderSessionRef(
+                    id=sess.id,
+                    event=OrderEventRef(
+                        id=event.id,
+                        title=event.title,
+                        poster_url=event.poster_url,
+                    ),
+                    venue=OrderVenueRef(
+                        name=venue.name,
+                        address=venue.address,
+                        city=CitySchema.model_validate(city),
+                    ),
+                    starts_at=sess.starts_at,
+                    price=sess.base_price,
                 ),
-                row_label=t.seat.row_label,
-                seat_label=t.seat.seat_label,
-                price_zone=BookedZone(id=t.zone.id, name=t.zone.name),
-                price=t.price,
+                seats=[
+                    BookedSeat(
+                        id=seat.id,
+                        section=BookedSection(
+                            id=section.id,
+                            name=section.name,
+                            kind=section.kind.lower(),
+                        ),
+                        row_label=seat.row_label,
+                        seat_label=seat.seat_label,
+                        price_zone=BookedZone(id=zone.id, name=zone.name),
+                        price=booking.price,
+                    )
+                    for booking, seat, section, zone in items
+                ],
+                total_price=order.total_price,
+                status=SchemaOrderStatus(order.status.lower()),
+                expires_at=expires_at,
+                created_at=order.created_at,
+                updated_at=order.updated_at,
             )
-            for t in tickets
-        ],
-        total_price=total_price,
-        status=SchemaOrderStatus.PENDING,
-        expires_at=expires_at,
-        created_at=order.created_at,
-        updated_at=order.updated_at,
+        )
+    return result
+
+
+async def _build_order_detail(db: AsyncSession, order: Order) -> OrderDetail:
+    return (await _build_orders_detail(db, [order]))[0]
+
+
+async def list_orders(
+    db: AsyncSession,
+    user: User,
+    *,
+    order_status: SchemaOrderStatus | None = None,
+    page: int = 1,
+    per_page: int = 20,
+) -> tuple[list[OrderDetail], Pagination]:
+    """Возвращает заказы текущего пользователя с пагинацией (BR-07)."""
+    filters = [Order.user_id == user.id]
+    if order_status is not None:
+        filters.append(Order.status == OrmOrderStatus(order_status.upper()))
+
+    total = (
+        await db.execute(select(func.count()).select_from(Order).where(*filters))
+    ).scalar_one()
+    orders = (
+        (
+            await db.execute(
+                select(Order)
+                .where(*filters)
+                .order_by(Order.created_at.desc(), Order.id)
+                .offset((page - 1) * per_page)
+                .limit(per_page)
+            )
+        )
+        .scalars()
+        .all()
     )
+    items = await _build_orders_detail(db, list(orders))
+    pagination = Pagination(
+        page=page,
+        per_page=per_page,
+        total=total,
+        total_pages=ceil(total / per_page) if total else 0,
+    )
+    return items, pagination
+
+
+async def _get_owned_order(
+    db: AsyncSession, order_id: UUID, user: User, *, for_update: bool = False
+) -> Order:
+    stmt = select(Order).where(Order.id == order_id, Order.user_id == user.id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    order = (await db.execute(stmt)).scalar_one_or_none()
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": ErrorCode.NOT_FOUND, "message": "Заказ не найден"},
+        )
+    return order
+
+
+async def get_order(db: AsyncSession, order_id: UUID, user: User) -> OrderDetail:
+    """Возвращает детали заказа, если он принадлежит текущему пользователю."""
+    order = await _get_owned_order(db, order_id, user)
+    return await _build_order_detail(db, order)
+
+
+async def _release_held_bookings(
+    db: AsyncSession,
+    order: Order,
+    *,
+    new_booking_status: BookingStatus,
+) -> int:
+    released = (
+        (
+            await db.execute(
+                update(Booking)
+                .where(
+                    Booking.order_id == order.id,
+                    Booking.status == BookingStatus.HELD,
+                )
+                .values(status=new_booking_status, expires_at=None)
+                .returning(Booking.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if released:
+        await db.execute(
+            update(Session)
+            .where(Session.id == order.session_id)
+            .values(
+                seats_available=func.least(
+                    Session.seats_available + len(released),
+                    Session.seats_total,
+                )
+            )
+        )
+    return len(released)
+
+
+async def cancel_order(db: AsyncSession, order_id: UUID, user: User) -> OrderDetail:
+    """Отменяет неоплаченный заказ и освобождает места (US-17)."""
+    order = await _get_owned_order(db, order_id, user, for_update=True)
+    if order.status in (OrmOrderStatus.PAID, OrmOrderStatus.CANCELLED):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": ErrorCode.ORDER_NOT_CANCELLABLE,
+                "message": "Этот заказ нельзя отменить",
+            },
+        )
+
+    order.status = OrmOrderStatus.CANCELLED
+    await _release_held_bookings(
+        db, order, new_booking_status=BookingStatus.CANCELLED
+    )
+    await db.commit()
+    await db.refresh(order)
+    return await _build_order_detail(db, order)
+
+
+async def pay_order(
+    db: AsyncSession,
+    order_id: UUID,
+    user: User,
+    gateway: PaymentGateway,
+    *,
+    method: str = "card",
+) -> OrderDetail:
+    """Проводит оплату заказа через шлюз (US-14, US-16, BR-02, BR-05)."""
+    order = await _get_owned_order(db, order_id, user, for_update=True)
+
+    if order.status == OrmOrderStatus.PAID:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": ErrorCode.ORDER_ALREADY_PAID,
+                "message": "Заказ уже оплачен",
+            },
+        )
+    if order.status == OrmOrderStatus.CANCELLED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": ErrorCode.ORDER_NOT_CANCELLABLE,
+                "message": "Нельзя оплатить отменённый заказ",
+            },
+        )
+
+    now = datetime.now(UTC)
+    bookings = (
+        (
+            await db.execute(
+                select(Booking)
+                .where(Booking.order_id == order.id)
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    held = [b for b in bookings if b.status == BookingStatus.HELD]
+    if not held or any(b.expires_at is None or b.expires_at <= now for b in held):
+        order.status = OrmOrderStatus.CANCELLED
+        await _release_held_bookings(
+            db, order, new_booking_status=BookingStatus.EXPIRED
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": ErrorCode.BOOKING_EXPIRED,
+                "message": "Срок удержания мест истёк. Выберите места заново",
+            },
+        )
+
+    result = await gateway.charge(
+        order_id=order.id, amount=order.total_price, method=method
+    )
+    if not result.succeeded:
+        # US-16: бронь остаётся в статусе HELD до истечения expires_at.
+        order.status = OrmOrderStatus.FAILED
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail={
+                "code": ErrorCode.PAYMENT_FAILED,
+                "message": result.reason or "Платёж отклонён шлюзом",
+            },
+        )
+
+    order.status = OrmOrderStatus.PAID
+    order.paid_at = now
+    await db.execute(
+        update(Booking)
+        .where(Booking.order_id == order.id, Booking.status == BookingStatus.HELD)
+        .values(status=BookingStatus.PAID, expires_at=None)
+    )
+    await db.commit()
+    await db.refresh(order)
+    return await _build_order_detail(db, order)
