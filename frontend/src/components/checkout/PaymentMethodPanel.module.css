@@ -33,7 +33,10 @@
   justify-content: center;
   gap: 8px;
   cursor: pointer;
-  transition: background 0.14s, border-color 0.14s, color 0.14s;
+  transition:
+    background 0.14s,
+    border-color 0.14s,
+    color 0.14s;
 }
 
 .methodBtn:hover {
@@ -73,7 +76,10 @@
   align-items: center;
   justify-content: space-between;
   cursor: pointer;
-  transition: background 0.14s, border-color 0.14s, color 0.14s;
+  transition:
+    background 0.14s,
+    border-color 0.14s,
+    color 0.14s;
 }
 
 .choiceBtn:hover {

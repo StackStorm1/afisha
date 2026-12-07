@@ -340,7 +340,9 @@ async def _build_orders_detail(
             .where(Session.id.in_(session_ids))
         )
     ).all()
-    sessions_by_id = {sess.id: (sess, venue, city, event) for sess, venue, city, event in session_rows}
+    sessions_by_id = {
+        sess.id: (sess, venue, city, event) for sess, venue, city, event in session_rows
+    }
 
     booking_rows = (
         await db.execute(
@@ -362,7 +364,10 @@ async def _build_orders_detail(
         sess, venue, city, event = sessions_by_id[order.session_id]
         items = bookings_by_order.get(order.id, [])
         expires_at = (
-            min((b.expires_at for b, *_ in items if b.expires_at is not None), default=None)
+            min(
+                (b.expires_at for b, *_ in items if b.expires_at is not None),
+                default=None,
+            )
             if order.status in (OrmOrderStatus.PENDING, OrmOrderStatus.FAILED)
             else None
         )
@@ -535,9 +540,7 @@ async def cancel_order(db: AsyncSession, order_id: UUID, user: User) -> OrderDet
         )
 
     order.status = OrmOrderStatus.CANCELLED
-    await _release_held_bookings(
-        db, order, new_booking_status=BookingStatus.CANCELLED
-    )
+    await _release_held_bookings(db, order, new_booking_status=BookingStatus.CANCELLED)
     await db.commit()
     await db.refresh(order)
     return await _build_order_detail(db, order)
@@ -575,9 +578,7 @@ async def pay_order(
     bookings = (
         (
             await db.execute(
-                select(Booking)
-                .where(Booking.order_id == order.id)
-                .with_for_update()
+                select(Booking).where(Booking.order_id == order.id).with_for_update()
             )
         )
         .scalars()
