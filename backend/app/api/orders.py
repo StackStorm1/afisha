@@ -1,7 +1,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query
 
 from app.api.deps import DbSession, current_user
 from app.models.users import User
@@ -11,9 +11,10 @@ from app.schemas.orders import (
     OrderDetailResponse,
     OrderListResponse,
     OrderStatus,
+    PayOrderRequest,
 )
 from app.services import orders as orders_service
-from app.stubs.fixtures import ORDER, PAGINATION
+from app.services.payment_gateway import PaymentGateway, get_payment_gateway
 
 router = APIRouter(prefix="/orders", tags=["orders"])
 
@@ -65,13 +66,18 @@ async def create_order(
     },
 )
 async def list_orders(
+    db: DbSession,
+    user: Annotated[User, Depends(current_user)],
     status: OrderStatus | None = Query(None, description="Фильтр по статусу брони"),
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
 ):
+    items, pagination = await orders_service.list_orders(
+        db, user, order_status=status, page=page, per_page=per_page
+    )
     return {
-        "data": [ORDER.model_dump(mode="json")],
-        "pagination": PAGINATION.model_dump(mode="json"),
+        "data": [item.model_dump(mode="json") for item in items],
+        "pagination": pagination.model_dump(mode="json"),
     }
 
 
@@ -89,8 +95,13 @@ async def list_orders(
         500: {"model": ErrorResponse, "description": "Внутренняя ошибка сервера"},
     },
 )
-async def get_order(id: UUID):
-    return {"data": ORDER.model_dump(mode="json")}
+async def get_order(
+    id: UUID,
+    db: DbSession,
+    user: Annotated[User, Depends(current_user)],
+):
+    order = await orders_service.get_order(db, id, user)
+    return {"data": order.model_dump(mode="json")}
 
 
 @router.delete(
@@ -108,8 +119,13 @@ async def get_order(id: UUID):
         500: {"model": ErrorResponse, "description": "Внутренняя ошибка сервера"},
     },
 )
-async def cancel_order(id: UUID):
-    return {"data": ORDER.model_dump(mode="json")}
+async def cancel_order(
+    id: UUID,
+    db: DbSession,
+    user: Annotated[User, Depends(current_user)],
+):
+    order = await orders_service.cancel_order(db, id, user)
+    return {"data": order.model_dump(mode="json")}
 
 
 @router.post(
@@ -132,7 +148,19 @@ async def cancel_order(id: UUID):
             "description": "Заказ уже оплачен, отменён или срок удержания истёк",
         },
         500: {"model": ErrorResponse, "description": "Внутренняя ошибка сервера"},
+        504: {
+            "model": ErrorResponse,
+            "description": "Платёжный шлюз не ответил вовремя — можно повторить (US-16)",
+        },
     },
 )
-async def pay_order(id: UUID):
-    return {"data": ORDER.model_dump(mode="json")}
+async def pay_order(
+    id: UUID,
+    db: DbSession,
+    user: Annotated[User, Depends(current_user)],
+    gateway: Annotated[PaymentGateway, Depends(get_payment_gateway)],
+    body: PayOrderRequest | None = Body(default=None),
+):
+    method = body.method if body is not None else "card"
+    order = await orders_service.pay_order(db, id, user, gateway, method=method)
+    return {"data": order.model_dump(mode="json")}

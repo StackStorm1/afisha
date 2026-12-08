@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import Header from '../components/Header.jsx';
 import PosterImage from '../components/PosterImage.jsx';
 import HoldBanner from '../components/seats/HoldBanner.jsx';
+import PaymentMethodPanel, {
+  SecurityNote,
+  validateNewCard,
+} from '../components/checkout/PaymentMethodPanel.jsx';
 import { getOrder, payOrder } from '../data/orders.js';
 import { useAuth } from '../store/useAuth.js';
 import { buildOrderRow, isPayable, ticketLines } from '../lib/orderView.js';
@@ -61,6 +65,10 @@ export default function CheckoutPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const failedRef = useRef(null);
+  const [method, setMethod] = useState('card');
+  const [cardMode, setCardMode] = useState('saved');
+  const [cardValues, setCardValues] = useState({ number: '', expiry: '', cvc: '' });
+  const [validationError, setValidationError] = useState(null);
 
   // Копия: мок меняет заказ на месте, и без новой ссылки react-query не
   // заметил бы смену статуса после перечитывания.
@@ -176,6 +184,24 @@ export default function CheckoutPage() {
           <aside className={styles.pay} aria-label="Оплата">
             <span className={styles.number}>{row.number}</span>
             <HoldBanner key={order.id} order={order} onExpire={backToSeats} plain />
+            <PaymentMethodPanel
+              method={method}
+              onMethodChange={(next) => {
+                setMethod(next);
+                setValidationError(null);
+              }}
+              cardMode={cardMode}
+              onCardModeChange={(next) => {
+                setCardMode(next);
+                setValidationError(null);
+              }}
+              cardValues={cardValues}
+              onCardValuesChange={(next) => {
+                setCardValues(next);
+                if (validationError) setValidationError(null);
+              }}
+              validationError={validationError}
+            />
             <div className={styles.total}>
               <span className={styles.totalLabel}>Итого</span>
               <span className={styles.totalValue}>{row.total}</span>
@@ -184,11 +210,9 @@ export default function CheckoutPage() {
             {failed && (
               <div className={styles.failed} role="alert" tabIndex={-1} ref={failedRef}>
                 <strong>Оплата не прошла</strong>
-                {/* Текст ответа шлюза про «данные карты» здесь не к месту:
-                    формы карты на экране нет. */}
                 <span>
                   Платёж отклонён. Места остаются за вами, пока идёт таймер, — попробуйте
-                  ещё раз.
+                  ещё раз или выберите другой способ оплаты.
                 </span>
               </div>
             )}
@@ -202,13 +226,21 @@ export default function CheckoutPage() {
               type="button"
               className={styles.payButton}
               disabled={pay.isPending}
-              onClick={() => pay.mutate()}
+              onClick={() => {
+                if (method === 'card' && cardMode === 'new') {
+                  const err = validateNewCard(cardValues);
+                  if (err) {
+                    setValidationError(err);
+                    return;
+                  }
+                }
+                setValidationError(null);
+                pay.mutate();
+              }}
             >
               {pay.isPending ? 'Оплата…' : failed ? 'Повторить оплату' : 'Оплатить'}
             </button>
-            <p className={styles.note}>
-              Оплата тестовая: деньги не списываются, карту вводить не нужно.
-            </p>
+            <SecurityNote />
           </aside>
         </div>
       </>

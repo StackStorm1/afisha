@@ -119,5 +119,11 @@ class OrderListResponse(BaseModel):
     pagination: Pagination
 
 
+class PayOrderRequest(BaseModel):
+    method: Literal["card", "sbp"] = Field(
+        default="card", description="Способ оплаты заказа"
+    )
+
+
 class OrderDetailResponse(BaseModel):
     data: OrderDetail
